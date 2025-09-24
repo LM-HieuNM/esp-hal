@@ -1449,7 +1449,7 @@ where
     #[cfg_attr(place_rmt_driver_in_ram, ram)]
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         WAKER[self.raw.channel() as usize].register(ctx.waker());
-        if self.raw.is_error() || self.raw.is_rx_done() {
+        if self.raw.is_error() || self.raw.is_rx_done() || self.raw.is_threshold_set() {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -1462,7 +1462,7 @@ pub trait RxChannelAsync {
     /// Start receiving a pulse code sequence.
     /// The length of sequence cannot exceed the size of the allocated RMT
     /// RAM.
-    async fn receive<T: From<u32> + Copy>(&mut self, data: &mut [T]) -> Result<(), Error>
+    async fn receive<T: From<u32> + Copy>(&mut self, data: &mut [T]) -> Result<usize, Error>
     where
         Self: Sized;
 }
@@ -1472,37 +1472,91 @@ where
     Raw: RxChannelInternal,
 {
     #[cfg_attr(place_rmt_driver_in_ram, ram)]
-    async fn receive<T: From<u32> + Copy>(&mut self, data: &mut [T]) -> Result<(), Error>
+    async fn receive<T: From<u32> + Copy>(&mut self, data: &mut [T]) -> Result<usize, Error>
     where
         Self: Sized,
     {
         let raw = self.raw;
+        //HieuNM add and modify to receive data longer
+        let mut current_index = 0;
+        // if data.len() > raw.memsize().codes() {
+        //     return Err(Error::InvalidDataLength);
+        // }
 
-        if data.len() > raw.memsize().codes() {
-            return Err(Error::InvalidDataLength);
-        }
-
-        raw.clear_rx_interrupts();
-        raw.listen_rx_interrupt(Event::End | Event::Error);
+        // raw.clear_rx_interrupts();
+        // raw.listen_rx_interrupt(Event::End | Event::Error);
         raw.start_receive();
 
-        (RmtRxFuture { raw }).await;
+        // start receive data
+        let memsize = raw.memsize().codes();
+        let mut current_index = 0;
+        loop {
+            // raw.clear_rx_interrupts();
+            raw.listen_rx_interrupt(Event::End | Event::Error | Event::Threshold);
+            (RmtRxFuture { raw }).await;
 
-        if raw.is_error() {
-            Err(Error::ReceiverError)
-        } else {
-            raw.stop_rx();
-            raw.clear_rx_interrupts();
-            raw.update();
+            if raw.is_error() {
+                return Err(Error::ReceiverError)
+            }  else if raw.is_threshold_set() {
+                raw.clear_rx_interrupts();
+                raw.update();
+                raw.listen_rx_interrupt(Event::Threshold);
 
-            let ptr = raw.channel_ram_start();
-            let len = data.len();
-            for (idx, entry) in data.iter_mut().take(len).enumerate() {
-                *entry = unsafe { ptr.add(idx).read_volatile().into() };
+                let ram_index = ((current_index / (memsize / 2)) % 2) * (memsize / 2);
+                let ptr = (raw.channel_ram_start().wrapping_add(ram_index * 4)) as *mut u32;
+                let chunk_size = core::cmp::min(memsize/2, data.len() - current_index);
+                for (idx, entry) in data.iter_mut().skip(current_index).take(chunk_size).enumerate() {
+                    *entry = unsafe { ptr.add(idx).read_volatile().into() };
+                    unsafe {
+                        (ptr as *mut u32).add(idx).write_volatile(0);
+                    }
+                }
+                current_index += chunk_size;
+                if current_index >= data.len() {
+                    return Err(Error::Overflow);
+                }
+            } else {
+                raw.stop_rx();
+                raw.clear_rx_interrupts();
+                raw.update();
+                let ram_index = ((current_index / (memsize / 2)) % 2) * (memsize / 2);
+                let ptr = (raw.channel_ram_start().wrapping_add(ram_index * 4)) as *const u32;
+                let mut chunk_size = core::cmp::min(memsize/2, data.len() - current_index);
+                for (idx, entry) in data.iter_mut().skip(current_index).take(chunk_size).enumerate() {
+                    let value = unsafe { ptr.add(idx).read_volatile() };
+                    if value == 0 {
+                        chunk_size = idx;
+                        break;
+                    }
+
+                    *entry = value.into();
+                    unsafe {
+                        (ptr as *mut u32).add(idx).write_volatile(0);
+                    }
+                }
+                current_index += chunk_size;
+                break;
             }
-
-            Ok(())
         }
+        // end receive data
+
+        // (RmtRxFuture { raw }).await;
+
+        // if raw.is_error() {
+        //     Err(Error::ReceiverError)
+        // } else {
+        //     raw.stop_rx();
+        //     raw.clear_rx_interrupts();
+        //     raw.update();
+
+        //     let ptr = raw.channel_ram_start();
+        //     let len = data.len();
+        //     for (idx, entry) in data.iter_mut().take(len).enumerate() {
+        //         *entry = unsafe { ptr.add(idx).read_volatile().into() };
+        //     }
+        // }
+
+        Ok(current_index)
     }
 }
 
@@ -1514,10 +1568,10 @@ fn async_interrupt_handler() {
     };
     if is_tx {
         unsafe { DynChannelAccess::<Tx>::conjure(channel) }
-            .unlisten_tx_interrupt(Event::End | Event::Error);
+            .unlisten_tx_interrupt(Event::End | Event::Error | Event::Threshold);
     } else {
         unsafe { DynChannelAccess::<Rx>::conjure(channel) }
-            .unlisten_rx_interrupt(Event::End | Event::Error);
+            .unlisten_rx_interrupt(Event::End | Event::Error | Event::Threshold);
     }
 
     WAKER[channel as usize].wake();
@@ -1660,7 +1714,8 @@ pub trait RxChannelInternal: ChannelInternal {
 
     fn start_receive(&self) {
         self.clear_rx_interrupts();
-        self.set_rx_wrap_mode(false);
+        self.set_threshold(24);
+        self.set_rx_wrap_mode(true);
         self.start_rx();
         self.update();
     }
@@ -1680,6 +1735,10 @@ pub trait RxChannelInternal: ChannelInternal {
     fn unlisten_rx_interrupt(&self, event: impl Into<EnumSet<Event>>) {
         self.set_rx_interrupt(event.into(), false);
     }
+    fn is_threshold_set(&self) -> bool; //HieuNM add 24/9
+    fn set_threshold(&self, threshold: u8); //HieuNM add 24/9
+    fn reset_rx_threshold_set(&self); //HieuNM add 24/9
+
 }
 
 #[cfg(not(any(esp32, esp32s2)))]
@@ -1757,12 +1816,12 @@ mod chip_specific {
         let st = RMT::regs().int_st().read();
 
         for ch_idx in 0..NUM_CHANNELS as u8 / 2 {
-            if st.ch_tx_end(ch_idx).bit() || st.ch_tx_err(ch_idx).bit() {
+            if st.ch_tx_end(ch_idx).bit() || st.ch_tx_err(ch_idx).bit() || st.ch_tx_thr_event(ch_idx).bit() {
                 // The first half of all channels support tx...
                 let ch_num = ch_idx;
                 return Some((ch_num, true));
             }
-            if st.ch_rx_end(ch_idx).bit() || st.ch_rx_err(ch_idx).bit() {
+            if st.ch_rx_end(ch_idx).bit() || st.ch_rx_err(ch_idx).bit() || st.ch_rx_thr_event(ch_idx).bit() {
                 // ...whereas the second half of channels support rx.
                 let ch_num = NUM_CHANNELS as u8 / 2 + ch_idx;
                 return Some((ch_num, false));
@@ -2076,6 +2135,13 @@ mod chip_specific {
             rmt.ch_rx_conf1(ch_idx).modify(|_, w| w.rx_en().clear_bit());
         }
 
+        //HieuNM add 24/9/2025
+        fn is_threshold_set(&self) -> bool {
+            let rmt = crate::peripherals::RMT::regs();
+            let ch_idx = ch_idx(self);
+            rmt.int_raw().read().ch_rx_thr_event(ch_idx).bit()
+        }
+
         fn set_rx_filter_threshold(&self, value: u8) {
             let rmt = crate::peripherals::RMT::regs();
             let ch_idx = ch_idx(self) as usize;
@@ -2112,6 +2178,21 @@ mod chip_specific {
                 w
             });
         }
+
+        // HieuNM add 24/9/2025
+        fn reset_rx_threshold_set(&self) {
+            let rmt = crate::peripherals::RMT::regs();
+            let ch_idx = ch_idx(self);
+            rmt.int_clr()
+                .write(|w| w.ch_rx_thr_event(ch_idx).set_bit());
+        }
+        // HieuNM add 24/9/2025
+        fn set_threshold(&self, threshold: u8) {
+            let rmt = crate::peripherals::RMT::regs();
+            let ch_idx = ch_idx(self);
+            rmt.ch_rx_lim(ch_idx as usize).modify(|_, w| unsafe { w.rx_lim().bits(threshold as u16) });
+        }
+
     }
 }
 
