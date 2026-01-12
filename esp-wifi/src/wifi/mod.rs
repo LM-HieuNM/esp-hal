@@ -1435,7 +1435,7 @@ pub(crate) fn wifi_start() -> Result<(), WifiError> {
             } else if #[cfg(feature = "ps-max-modem")] {
                 let ps_mode = include::wifi_ps_type_t_WIFI_PS_MAX_MODEM;
             } else if #[cfg(coex)] {
-                let ps_mode = include::wifi_ps_type_t_WIFI_PS_MIN_MODEM;
+                let ps_mode = include::wifi_ps_type_t_WIFI_PS_NONE;
             } else {
                 let ps_mode = include::wifi_ps_type_t_WIFI_PS_NONE;
             }
